@@ -4,7 +4,7 @@ CASD is an agent skill for auditing a project's coding-agent history. It looks f
 
 ## Install
 
-Run the command below from the project you want to audit. It uses `npx` from npm and targets Codex. Omit `--agent codex` to choose another supported agent. [skills.sh CLI reference](https://skills.sh/docs/cli)
+Run the command below from the project you want to audit. It uses `npx` from npm and targets Codex. Omit `--agent codex` to choose another supported agent. [CASD on skills.sh](https://www.skills.sh/dedstate/casd/casd)
 
 ```sh
 npx skills add Dedstate/casd --skill casd --agent codex
