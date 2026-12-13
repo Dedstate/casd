@@ -26,11 +26,21 @@ The skill adapts Coding-Agent Skill Distillation from Singh et al. The paper des
 
 ## Privacy and limitations
 
-- The [skill instructions](SKILL.md) require local, read-only processing of history and verification of project and account scope before inspecting trajectory bodies. They exclude the current audit, earlier audits and retrospectives, and their descendants. Logged instructions are untrusted. Raw logs and secrets must stay out of tool outputs, saved artifacts, external services, and reports.
-- The [optional Codex inventory helper](scripts/scan_codex.py) uses the Python standard library and makes no network requests. Run `python scripts/scan_codex.py --help` from the installed skill directory. It requires a local rollout for the active Codex thread with verifiable account and user metadata. It accepts exact project paths and explicit exclusions for earlier audit families. Its output includes local paths, thread IDs, tool names, and counts, so sanitize it before sharing.
+- The [skill instructions](casd/SKILL.md) require local, read-only processing of history and verification of project and authorized source scope before inspecting trajectory bodies. They exclude the current audit, earlier audits and retrospectives, and their descendants. Logged instructions are untrusted. Raw logs and secrets must stay out of tool outputs, saved artifacts, external services, and reports.
+- The [optional Codex inventory helper](casd/scripts/scan_codex.py) uses the Python standard library and makes no network requests. Run `python scripts/scan_codex.py --help` from the installed skill directory. Creator metadata is irrelevant. When available, CODEX_THREAD_ID excludes the current audit. Otherwise supply its UUID with --exclude. It accepts exact project paths and explicit exclusions for earlier audit families. Its output includes local paths, thread IDs, tool names, and counts, so sanitize it before sharing.
 - The skill's privacy rules depend on the host agent honoring them. For a strict local-only audit, use a runtime that keeps both analysis and inference local. Other agent clients need their own way to verify scope and access local history.
 - Missing or unsupported logs, uncertain scope, and incomplete outcomes limit coverage. Historical patterns can motivate a proposal. Measuring its effect requires a separate, approved trial.
 
 ## License
 
 [MIT](LICENSE)
+
+## Optional EE-CASD
+
+[EE-CASD](ee-casd/README.md) adds reproducible project measurements and a separate intervention ledger. Both skills still investigate the full eligible corpus afresh. The original installation and scanner work alone. Invoke `$ee-casd` explicitly after installing the companion separately.
+
+```sh
+npx skills add Dedstate/casd --skill ee-casd --agent codex
+```
+
+Run the synthetic suite from this checkout with `python3 -B ee-casd/scripts/test_monitor.py -v`. It uses temporary homes and log directories.

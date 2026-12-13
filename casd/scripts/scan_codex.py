@@ -57,46 +57,30 @@ def log_record(line):
     return record.get("type"), payload if isinstance(payload, dict) else {}
 
 
-def session_identity(meta):
-    identity = (meta.get("creator_account_id"), meta.get("creator_user_id"))
-    if meta.get("account_scoped") is True and all(
-        isinstance(value, str) and value.strip() for value in identity
-    ):
-        return identity
-    return None
-
-
-def active_identity(paths, active):
-    matches = [path for path in paths if path.stem.lower().endswith(f"-{active}")]
-    if len(matches) != 1:
-        return None
-    with matches[0].open("rb", buffering=0) as stream:
-        kind, meta = log_record(stream.readline())
-    if kind == "session_meta" and thread_id(meta.get("id")) == active:
-        return session_identity(meta)
-    return None
-
-
-def read_header(path, project_dirs, identity):
+def read_header(path, project_dirs):
     # Avoid reading ahead into the body before scope has been checked.
     with path.open("rb", buffering=0) as stream:
         stop = os.fstat(stream.fileno()).st_size
         kind, meta = log_record(stream.readline(stop))
     if kind != "session_meta":
         return "unsupported_header", None
-    if cwd_key(meta.get("cwd")) not in project_dirs:
-        return "outside_project_or_unknown", None
     identifier = thread_id(meta.get("id"))
     if not identifier:
         return "unsupported_header", None
     source = meta.get("source")
-    parent = thread_id(meta.get("parent_thread_id"))
     subagent = source.get("subagent") if isinstance(source, dict) else None
     spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
-    if not parent and isinstance(spawn, dict):
-        parent = thread_id(spawn.get("parent_thread_id"))
+    links = [meta.get(key) for key in ("parent_thread_id", "forked_from_id", "retry_of", "parent_id")]
+    if isinstance(spawn, dict):
+        links.append(spawn.get("parent_thread_id"))
+    parents = {thread_id(value) for value in links if value is not None}
+    if len(parents) > 1:
+        return "conflicting_parent_metadata", ({"id": identifier, "parent": None}, None, stop)
+    parent = next(iter(parents), None)
     thread_source = meta.get("thread_source")
-    if thread_source == "guardian_review":
+    if None in parents:
+        role = "unknown"
+    elif thread_source == "guardian_review":
         role = "review"
     elif parent or thread_source == "subagent" or subagent is not None:
         role = "worker"
@@ -105,8 +89,13 @@ def read_header(path, project_dirs, identity):
     else:
         role = "unknown"
     header = {"id": identifier, "parent": parent, "role": role}
-    reason = None if session_identity(meta) == identity else "outside_account_or_unknown"
-    return reason, (header, timestamp(meta.get("timestamp")), stop)
+    if cwd_key(meta.get("cwd")) not in project_dirs:
+        return "outside_project_or_unknown", (header, None, stop)
+    try:
+        started = timestamp(meta.get("timestamp"))
+    except ValueError:
+        return "unreadable_or_malformed", (header, None, stop)
+    return None, (header, started, stop)
 
 
 def has_excluded_ancestor(identifier, parents, excluded):
@@ -119,14 +108,13 @@ def has_excluded_ancestor(identifier, parents, excluded):
     return False
 
 
-def inspect_log(path, header, started, stop, project_dirs, identity):
+def inspect_log(path, header, started, stop, project_dirs):
     row = dict(header, started_utc=started.isoformat(), path=str(path),
                turn_starts=0, turn_ends=0, turn_error_markers=0, user_message_lines=[])
     with path.open("rb", buffering=0) as raw, BufferedReader(raw) as stream:
         kind, meta = log_record(raw.readline(stop))
         if (kind != "session_meta" or thread_id(meta.get("id")) != row["id"]
-                or cwd_key(meta.get("cwd")) not in project_dirs
-                or session_identity(meta) != identity):
+                or cwd_key(meta.get("cwd")) not in project_dirs):
             return "changed_header", None
         calls = Counter()
         repeats = Counter()
@@ -140,8 +128,6 @@ def inspect_log(path, header, started, stop, project_dirs, identity):
             kind, payload = log_record(line)
             if kind in ("session_meta", "turn_context") and cwd_key(payload.get("cwd")) not in project_dirs:
                 return "mixed_or_unknown_turn_scope", None
-            if kind == "session_meta" and session_identity(payload) != identity:
-                return "mixed_or_unknown_identity", None
             item = payload.get("type")
             if kind == "event_msg":
                 if item == "task_started":
@@ -207,7 +193,6 @@ def candidate_logs(roots):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Run from an active Codex thread. Its local rollout establishes account and user scope.",
     )
     parser.add_argument("--project", action="append", type=Path, required=True,
                         help="Exact permitted project working directory. Repeat for known checkout paths.")
@@ -231,27 +216,19 @@ def main():
         parser.error("--exclude requires a thread UUID")
     excluded = {thread_id(value) for value in args.exclude}
     active = thread_id(os.environ.get("CODEX_THREAD_ID"))
-    if not active:
-        parser.error("a valid CODEX_THREAD_ID is required to verify account scope")
-    excluded.add(active)
+    if active:
+        excluded.add(active)
     codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     codex_roots = [codex / "sessions", codex / "archived_sessions"]
     roots = [path.resolve() for path in (args.logs or codex_roots)]
     if args.logs and not all(path.is_dir() for path in roots):
         parser.error("each --logs must be a directory")
-    try:
-        identity = active_identity(candidate_logs(codex_roots), active)
-    except (OSError, RuntimeError, ValueError):
-        identity = None
-    if identity is None:
-        parser.error("cannot verify the active Codex account and user from local session metadata")
-
     status = Counter()
     logs = []
     parents = {}
     for path in candidate_logs(roots):
         try:
-            reason, log = read_header(path, project_dirs, identity)
+            reason, log = read_header(path, project_dirs)
         except (OSError, RuntimeError, ValueError):
             status["unreadable_or_malformed"] += 1
             continue
@@ -260,7 +237,9 @@ def main():
             continue
         header, started, stop = log
         identifier = header["id"]
-        if identifier in parents and parents[identifier] != header["parent"]:
+        if reason == "conflicting_parent_metadata":
+            excluded.add(identifier)
+        elif identifier in parents and parents[identifier] != header["parent"]:
             excluded.add(identifier)
             status["conflicting_parent_metadata"] += 1
         # A header can connect an excluded family even when its body is ineligible.
@@ -279,7 +258,7 @@ def main():
             status["outside_window"] += 1
             continue
         try:
-            reason, row = inspect_log(path, header, started, stop, project_dirs, identity)
+            reason, row = inspect_log(path, header, started, stop, project_dirs)
         except (OSError, RuntimeError, ValueError):
             status["unreadable_or_malformed"] += 1
             continue
@@ -294,6 +273,17 @@ def main():
 
     result = sorted(rows.values(),
                     key=lambda row: (row["started_utc"], row["id"]), reverse=True)
+
+    def unresolved(row):
+        seen = set()
+        while row and row["id"] not in seen:
+            if row["parent"] is None:
+                return row["role"] != "root"
+            seen.add(row["id"])
+            row = rows.get(row["parent"])
+        return True
+
+    status["unresolved_lineage"] = sum(map(unresolved, result))
     status["eligible_threads"] = len(result)
     status["available_log_roots"] = sum(path.is_dir() for path in roots)
     print(json.dumps({"since_utc": since.isoformat(), "before_utc": before.isoformat(),
